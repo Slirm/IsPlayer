@@ -1,6 +1,8 @@
 package com.example.isplayer.presentation.home
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -23,6 +25,7 @@ import com.example.isplayer.R
 import com.example.isplayer.domain.model.Folder
 import com.example.isplayer.utils.bounceClick
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun DrawerContent(
     folders: List<Folder>,
@@ -32,7 +35,11 @@ fun DrawerContent(
     onImportVideoClick: () -> Unit,
     onImportFromGalleryClick: () -> Unit,
     onImportFromDownloadClick: () -> Unit,
-    onAddFolderClick: () -> Unit
+    onAddFolderClick: () -> Unit,
+    onFolderRenameClick: (Folder) -> Unit,
+    onFolderDeleteClick: (Folder) -> Unit,
+    onRecentClick: () -> Unit,
+    onSettingsClick: () -> Unit
 ) {
     var isImportMenuExpanded by remember { mutableStateOf(false) }
 
@@ -156,6 +163,7 @@ fun DrawerContent(
                 Column(modifier = Modifier.padding(vertical = 8.dp)) {
                     folders.forEach { folder ->
                         val isSelected = folder.id == currentFolderId
+                        var showFolderMenu by remember(folder.id) { mutableStateOf(false) }
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -169,7 +177,14 @@ fun DrawerContent(
                                         if (isSelected) MaterialTheme.colorScheme.primaryContainer
                                         else Color.Transparent
                                     )
-                                    .bounceClick { onFolderClick(folder.id) }
+                                    .combinedClickable(
+                                        onClick = { onFolderClick(folder.id) },
+                                        onLongClick = {
+                                            if (!folder.isDefault) {
+                                                showFolderMenu = true
+                                            }
+                                        }
+                                    )
                                     .padding(horizontal = 16.dp, vertical = 14.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -196,6 +211,37 @@ fun DrawerContent(
                                     }
                                 }
                             }
+
+                            DropdownMenu(
+                                expanded = showFolderMenu,
+                                onDismissRequest = { showFolderMenu = false },
+                                modifier = Modifier.background(MaterialTheme.colorScheme.surface)
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("重命名") },
+                                    onClick = {
+                                        showFolderMenu = false
+                                        onFolderRenameClick(folder)
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Outlined.Edit, contentDescription = null)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("删除") },
+                                    onClick = {
+                                        showFolderMenu = false
+                                        onFolderDeleteClick(folder)
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Outlined.Delete,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -211,8 +257,8 @@ fun DrawerContent(
                 elevation = CardDefaults.cardElevation(0.dp)
             ) {
                 Column(modifier = Modifier.padding(vertical = 8.dp)) {
-                    DrawerActionItem(icon = Icons.Outlined.Schedule, text = "最近播放", onClick = { })
-                    DrawerActionItem(icon = Icons.Outlined.Settings, text = "设置", onClick = { })
+                    DrawerActionItem(icon = Icons.Outlined.Schedule, text = "最近播放", onClick = onRecentClick)
+                    DrawerActionItem(icon = Icons.Outlined.Settings, text = "设置", onClick = onSettingsClick)
                 }
             }
         }

@@ -3,29 +3,32 @@ package com.example.isplayer.presentation.home
 import android.content.Context
 import android.net.Uri
 import android.util.Log
-import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 
 import com.example.isplayer.domain.model.Folder
 import com.example.isplayer.domain.model.LocalVideo
+import com.example.isplayer.domain.model.VideoImportProgress
 import com.example.isplayer.domain.usecase.AddFolderUseCase
+import com.example.isplayer.domain.usecase.DeleteFolderUseCase
+import com.example.isplayer.domain.usecase.DeleteVideosUseCase
 import com.example.isplayer.domain.usecase.GetFoldersUseCase
 import com.example.isplayer.domain.usecase.GetVideosUseCase
 import com.example.isplayer.domain.usecase.ImportVideoUseCase
+import com.example.isplayer.domain.usecase.ImportFoldersUseCase
+import com.example.isplayer.domain.usecase.MoveVideosUseCase
+import com.example.isplayer.domain.usecase.RenameFolderUseCase
+import com.example.isplayer.domain.usecase.RenameVideoUseCase
 import com.example.isplayer.domain.usecase.ScanDefaultFolderUseCase
 import com.example.isplayer.domain.usecase.SyncVideosUseCase
 import com.example.isplayer.utils.VideoMetadataUtils
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import javax.inject.Inject
 
 enum class SortOrder {
@@ -36,8 +39,11 @@ data class HomeUiState(
     val folders: List<Folder> = emptyList(),
     val currentFolderId: Long = 1L,
     val videos: List<LocalVideo> = emptyList(),
+    val selectedVideoIds: Set<Long> = emptySet(),
     val isLoading: Boolean = false,
-    val error: String? = null
+    val importProgress: VideoImportProgress? = null,
+    val error: String? = null,
+    val userMessage: String? = null
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -46,11 +52,20 @@ class HomeViewModel @Inject constructor(
     private val getVideosUseCase: GetVideosUseCase,
     private val getFoldersUseCase: GetFoldersUseCase,
     private val addFolderUseCase: AddFolderUseCase,
+    private val renameFolderUseCase: RenameFolderUseCase,
+    private val renameVideoUseCase: RenameVideoUseCase,
+    private val deleteFolderUseCase: DeleteFolderUseCase,
     private val importVideoUseCase: ImportVideoUseCase,
+    private val importFoldersUseCase: ImportFoldersUseCase,
+    private val deleteVideosUseCase: DeleteVideosUseCase,
+    private val moveVideosUseCase: MoveVideosUseCase,
     private val scanDefaultFolderUseCase: ScanDefaultFolderUseCase,
     private val syncVideosUseCase: SyncVideosUseCase,
     @ApplicationContext private val context: Context
 ) : ViewModel() {
+
+    private val displayPreferences = context.getSharedPreferences("home_display", Context.MODE_PRIVATE)
+    private val savedSortOrder = displayPreferences.getString("sort_order", null)
 
     private val _uiState = MutableStateFlow(HomeUiState())
     val uiState: StateFlow<HomeUiState> = _uiState.asStateFlow()
@@ -59,22 +74,21 @@ class HomeViewModel @Inject constructor(
     val searchQuery = _searchQuery.asStateFlow()
     
     private val _currentFolderId = MutableStateFlow(1L)
+    private val _screenActive = MutableStateFlow(false)
     
-    private val _sortOrder = MutableStateFlow(SortOrder.DATE_ADDED)
+    private val _sortOrder = MutableStateFlow(
+        SortOrder.entries.firstOrNull { it.name == savedSortOrder } ?: SortOrder.DATE_ADDED
+    )
     val sortOrder = _sortOrder.asStateFlow()
+
+    private val _isGridView = MutableStateFlow(displayPreferences.getBoolean("grid_view", false))
+    val isGridView = _isGridView.asStateFlow()
 
     init {
         viewModelScope.launch {
             // 确保应用第一次启动时，存在默认的"首页"文件夹
             try {
                 addFolderUseCase("首页")
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-            
-            // 同步视频状态，移除已经被删除的文件
-            try {
-                syncVideosUseCase()
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -87,14 +101,22 @@ class HomeViewModel @Inject constructor(
         viewModelScope.launch {
             try {
                 syncVideosUseCase()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
     }
 
+    fun setScreenActive(active: Boolean) {
+        _screenActive.value = active
+    }
+
     private fun observeFolders() {
-        getFoldersUseCase()
+        _screenActive.flatMapLatest { active ->
+            if (active) getFoldersUseCase() else emptyFlow()
+        }
             .onEach { folders ->
                 _uiState.update { it.copy(folders = folders) }
                 if (folders.isNotEmpty() && !folders.any { it.id == _currentFolderId.value }) {
@@ -105,32 +127,30 @@ class HomeViewModel @Inject constructor(
     }
 
     private fun observeVideos() {
-        combine(
-            _currentFolderId.flatMapLatest { folderId -> getVideosUseCase(folderId) },
-            _searchQuery,
-            _sortOrder
-        ) { videos, query, sortOrder ->
-            var result = videos
-
-            // Filter
-            if (query.isNotBlank()) {
-                result = result.filter { it.title.contains(query, ignoreCase = true) }
+        _screenActive.flatMapLatest { active ->
+            if (!active) return@flatMapLatest emptyFlow()
+            combine(
+                _currentFolderId.flatMapLatest { folderId -> getVideosUseCase(folderId) },
+                _searchQuery,
+                _sortOrder
+            ) { videos, query, sortOrder ->
+                val filtered = if (query.isBlank()) videos else {
+                    videos.filter { it.title.contains(query, ignoreCase = true) }
+                }
+                when (sortOrder) {
+                    SortOrder.NAME -> filtered.sortedBy { it.title }
+                    SortOrder.DATE_ADDED -> filtered
+                    SortOrder.DURATION -> filtered.sortedByDescending { it.duration }
+                }
             }
-
-            // Sort
-            result = when (sortOrder) {
-                SortOrder.NAME -> result.sortedBy { it.title }
-                SortOrder.DATE_ADDED -> result.sortedByDescending { it.dateAdded }
-                SortOrder.DURATION -> result.sortedByDescending { it.duration }
-            }
-            
-            result
         }
+        .flowOn(Dispatchers.Default)
+        .distinctUntilChanged()
         .onEach { filteredAndSortedVideos ->
-            _uiState.update { it.copy(videos = filteredAndSortedVideos, isLoading = false) }
+            _uiState.update { it.copy(videos = filteredAndSortedVideos, isLoading = it.importProgress != null) }
         }
         .catch { e ->
-            _uiState.update { it.copy(error = e.message ?: "Unknown Error", isLoading = false) }
+            _uiState.update { it.copy(error = e.message ?: "Unknown Error", isLoading = it.importProgress != null) }
         }
         .launchIn(viewModelScope)
     }
@@ -151,12 +171,146 @@ class HomeViewModel @Inject constructor(
         }
     }
 
+    fun renameFolder(folder: Folder, name: String) {
+        viewModelScope.launch {
+            try {
+                renameFolderUseCase(folder, name)
+                _uiState.update { it.copy(userMessage = "文件夹已重命名") }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    suspend fun createMoveFolder(name: String): Long {
+        require(name.isNotBlank()) { "请输入文件夹名称" }
+        val id = addFolderUseCase(name.trim())
+        require(id != _currentFolderId.value) { "视频已在此文件夹，请选择其他名称" }
+        return id
+    }
+
+    suspend fun renameVideo(video: LocalVideo, name: String) {
+        renameVideoUseCase(video, name)
+        _uiState.update { it.copy(userMessage = "视频及源文件已重命名") }
+    }
+
+    fun deleteFolder(folder: Folder) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            try {
+                val result = deleteFolderUseCase(folder)
+                val message = when {
+                    folder.isDefault -> "默认文件夹不能删除"
+                    result.deleted -> "已删除文件夹，删除 ${result.deletedVideos} 个视频"
+                    result.failedVideos > 0 -> "有 ${result.failedVideos} 个视频删除失败，文件夹已保留"
+                    else -> "文件夹未删除"
+                }
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        selectedVideoIds = emptySet(),
+                        userMessage = message
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message, isLoading = false) }
+            }
+        }
+    }
+
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
     }
 
     fun onSortOrderChange(order: SortOrder) {
         _sortOrder.value = order
+        displayPreferences.edit().putString("sort_order", order.name).apply()
+    }
+
+    fun onGridViewChange(isGridView: Boolean) {
+        _isGridView.value = isGridView
+        displayPreferences.edit().putBoolean("grid_view", isGridView).apply()
+    }
+
+    fun enterSelection(videoId: Long) {
+        _uiState.update { it.copy(selectedVideoIds = setOf(videoId)) }
+    }
+
+    fun toggleVideoSelection(videoId: Long) {
+        _uiState.update { state ->
+            val nextSelection = if (videoId in state.selectedVideoIds) {
+                state.selectedVideoIds - videoId
+            } else {
+                state.selectedVideoIds + videoId
+            }
+            state.copy(selectedVideoIds = nextSelection)
+        }
+    }
+
+    fun clearVideoSelection() {
+        _uiState.update { it.copy(selectedVideoIds = emptySet()) }
+    }
+
+    fun deleteVideo(video: LocalVideo) {
+        deleteVideos(listOf(video))
+    }
+
+    fun deleteSelectedVideos(deleteSourceFiles: Boolean = false) {
+        val selected = _uiState.value.videos.filter { it.id in _uiState.value.selectedVideoIds }
+        deleteVideos(selected, deleteSourceFiles)
+    }
+
+    fun moveSelectedVideos(targetFolderId: Long) {
+        val state = _uiState.value
+        val selectedIds = state.videos.filter { it.id in state.selectedVideoIds }.map { it.id }
+        if (selectedIds.isEmpty() || state.isLoading) return
+        val targetName = state.folders.firstOrNull { it.id == targetFolderId }?.name ?: "目标文件夹"
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            try {
+                val moved = moveVideosUseCase(selectedIds, targetFolderId)
+                _uiState.update {
+                    it.copy(
+                        selectedVideoIds = emptySet(),
+                        isLoading = false,
+                        userMessage = if (moved > 0) "已将 $moved 个视频移动到“$targetName”"
+                            else "未找到可移动的视频，请重新选择"
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update { it.copy(isLoading = false, userMessage = e.message ?: "移动失败，请重试") }
+            }
+        }
+    }
+
+    private fun deleteVideos(videos: List<LocalVideo>, deleteSourceFiles: Boolean = false) {
+        if (videos.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoading = true, error = null) }
+            try {
+                val result = deleteVideosUseCase(videos, deleteSourceFiles)
+                val message = when {
+                    !deleteSourceFiles -> "已从应用中移除 ${result.deletedCount} 个视频，源文件已保留"
+                    result.failedCount > 0 -> "已删除 ${result.deletedCount} 个视频，${result.failedCount} 个源文件删除失败，已保留在列表中"
+                    else -> "已删除 ${result.deletedCount} 个视频及源文件"
+                }
+                _uiState.update {
+                    it.copy(
+                        selectedVideoIds = emptySet(),
+                        isLoading = false,
+                        userMessage = message
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update { it.copy(error = e.message, isLoading = false) }
+            }
+        }
+    }
+
+    fun consumeUserMessage() {
+        _uiState.update { it.copy(userMessage = null) }
     }
 
     fun scanDefaultFolder() {
@@ -172,131 +326,52 @@ class HomeViewModel @Inject constructor(
     }
 
     fun importVideo(uri: Uri) {
+        if (_uiState.value.importProgress != null) return
+        val targetFolderId = _currentFolderId.value
+        _uiState.update { it.copy(isLoading = true, error = null, importProgress = VideoImportProgress(0, 1)) }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            _uiState.update { it.copy(isLoading = true, error = null) }
             try {
                 // Get video metadata and import it
                 val fileInfo = getFileInfo(uri)
                 Log.d("VideoImport", "Single file imported: uri=$uri, name=${fileInfo.first}, size=${fileInfo.second}")
                 val video = VideoMetadataUtils.extractVideoMetadata(context, uri, fileInfo.second, fileInfo.first)
-                val videoWithFolder = video.copy(folderId = _currentFolderId.value)
+                val videoWithFolder = video.copy(folderId = targetFolderId)
                 importVideoUseCase(videoWithFolder)
-                _uiState.update { it.copy(isLoading = false) } // 确保导入成功后取消加载状态
+                _uiState.update { it.copy(importProgress = VideoImportProgress(1, 1)) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(error = e.message, isLoading = false) }
+                _uiState.update { it.copy(error = e.message) }
+            } finally {
+                _uiState.update { it.copy(isLoading = false, importProgress = null) }
             }
         }
     }
 
     fun importVideosFromFolders(sourceUris: List<Uri>, targetFolderId: Long) {
+        if (sourceUris.isEmpty() || _uiState.value.importProgress != null) return
+        _uiState.update { it.copy(isLoading = true, error = null, importProgress = VideoImportProgress()) }
         viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
-            _uiState.update { it.copy(isLoading = true, error = null) }
             try {
-                for (uri in sourceUris) {
-                    val documentTree = DocumentFile.fromTreeUri(context, uri)
-                    if (documentTree != null) {
-                        scanDocumentTree(documentTree, targetFolderId)
-                    }
+                val result = importFoldersUseCase(sourceUris, targetFolderId) { progress ->
+                    _uiState.update { it.copy(importProgress = progress) }
                 }
+                _uiState.update {
+                    it.copy(userMessage = if (result.failedCount > 0) {
+                        "已导入 ${result.importedCount} 个视频，${result.failedCount} 个导入失败。" +
+                            (result.failureMessage ?: "请检查文件和文件夹授权。")
+                    } else "已导入 ${result.importedCount} 个视频")
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 _uiState.update { it.copy(error = e.message) }
             } finally {
-                _uiState.update { it.copy(isLoading = false) }
+                _uiState.update { it.copy(isLoading = false, importProgress = null) }
                 // switch to target folder to see the imported videos
                 selectFolder(targetFolderId)
             }
         }
-    }
-
-    private suspend fun scanDocumentTree(directory: DocumentFile, targetFolderId: Long) = coroutineScope {
-        // 移除了 .m3u8 和 .ts，因为本地 m3u8（尤其是浏览器下载的）通常包含加密或路径权限问题，无法直接播放
-        val videoExtensions = listOf(".mp4", ".mkv", ".avi", ".mov", ".flv", ".wmv", ".webm")
-        
-        val deferredJobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
-        // 限制并发数量，避免 MediaMetadataRetriever 过多导致内存溢出或底层崩溃
-        val semaphore = Semaphore(5)
-
-        suspend fun scanRecursively(dir: DocumentFile) {
-            val files = dir.listFiles()
-            
-            // 为了提升性能，我们不再根据 m3u8 直接跳过整个文件夹（因为 MP4 可能和它们混在一起）
-            // 但是我们要避免在几千个 .ts 文件上浪费时间去评估复杂的过滤逻辑。
-            files.forEach { file ->
-                if (file.isDirectory) {
-                    // 递归扫描子文件夹
-                    scanRecursively(file)
-                } else if (file.isFile) {
-                    val name = file.name?.lowercase() ?: ""
-                    
-                    // 1. 最外层极速拦截：如果是隐藏文件夹（以 . 开头）或隐藏文件，但如果是我们要的视频格式则放行
-                    val isHidden = name.startsWith(".")
-                    val isVideoByExt = videoExtensions.any { ext -> name.endsWith(ext) }
-                    
-                    if (isHidden && !isVideoByExt) {
-                        return@forEach // 如果是隐藏文件且不是我们支持的视频格式，直接跳过
-                    }
-                    
-                    // 2. 过滤已知的流媒体碎片
-                    if (name.endsWith(".ts") || name.endsWith(".m3u8") || name.endsWith(".key")) {
-                        return@forEach // 等同于 continue，直接进入下一个文件
-                    }
-                    
-                    val isVideoByType = file.type?.startsWith("video/") == true && file.type != "video/mp2ts"
-                    
-                    if (isVideoByType || isVideoByExt) {
-                        // 只有通过了极速拦截，且确实是我们要的视频格式（如 .mp4），我们再去查它的大小
-                        // 因为 file.length() 在 SAF 下是一个耗时的跨进程 I/O 操作
-                        val isTooSmall = file.length() < 1024 * 1024 // 必须大于 1MB
-                        
-                        if (!isTooSmall) {
-                            deferredJobs.add(async {
-                                semaphore.acquire() // Use acquire() and try-finally instead of withPermit to ensure proper release
-                                try {
-                                    val documentUri = file.uri
-                                    val uriStr = documentUri.toString()
-                                    
-                                    // 1. 先查数据库，如果已经存在，直接跳过，避免耗时的元数据提取
-                                    val exists = importVideoUseCase.exists(uriStr)
-                                    
-                                    if (!exists) {
-                                        // 2. 提取元数据 (最耗时的一步，现在在并发和子线程中执行)
-                                        val video = VideoMetadataUtils.extractVideoMetadata(
-                                            context,
-                                            documentUri,
-                                            file.length(),
-                                            file.name ?: "Unknown Video"
-                                        )
-                                        
-                                        // SAF 权限保留：导入时尝试保留对这个具体文件的读取权限
-                                        try {
-                                            context.contentResolver.takePersistableUriPermission(
-                                                documentUri,
-                                                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                                            )
-                                        } catch (e: Exception) {
-                                            // 忽略无法获取持久化权限的文件
-                                        }
-                                        
-                                        val videoWithFolder = video.copy(folderId = targetFolderId)
-                                        // 3. 存入数据库
-                                        importVideoUseCase(videoWithFolder)
-                                    }
-                                } catch (e: Exception) {
-                                    // 提取失败时忽略该文件
-                                } finally {
-                                    semaphore.release()
-                                }
-                                Unit // Ensure the block returns Unit
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        
-        scanRecursively(directory)
-        // 等待所有提取和插入任务完成
-        deferredJobs.awaitAll()
     }
 
     private fun getFileInfo(uri: Uri): Pair<String, Long> {

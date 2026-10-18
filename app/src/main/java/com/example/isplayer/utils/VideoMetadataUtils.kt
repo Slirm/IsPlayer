@@ -4,9 +4,19 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import com.example.isplayer.domain.model.LocalVideo
+import com.example.isplayer.data.storage.LocalHlsSupport
 
 object VideoMetadataUtils {
     fun extractVideoMetadata(context: Context, uri: Uri, size: Long = 0, title: String = "Unknown"): LocalVideo {
+        if (!uri.toString().startsWith("file:///android_asset/")) {
+            val hls = LocalHlsSupport(context).readInfo(uri)
+            if (hls != null) {
+                return LocalVideo(
+                    uri = uri.toString(), title = title, duration = hls.durationMs,
+                    size = size, dateAdded = System.currentTimeMillis()
+                )
+            }
+        }
         val retriever = MediaMetadataRetriever()
         var duration = 0L
         var width = 0

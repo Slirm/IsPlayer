@@ -18,6 +18,15 @@ interface FolderDao {
     @Query("SELECT * FROM folders WHERE name = :name LIMIT 1")
     suspend fun getFolderByName(name: String): FolderEntity?
 
+    @Query("SELECT * FROM folders WHERE id = :folderId LIMIT 1")
+    suspend fun getFolderById(folderId: Long): FolderEntity?
+
     @Query("SELECT * FROM folders WHERE isDefault = 1 LIMIT 1")
     suspend fun getDefaultFolder(): FolderEntity?
+
+    @Query("UPDATE folders SET name = :name WHERE id = :folderId AND isDefault = 0")
+    suspend fun renameFolder(folderId: Long, name: String)
+
+    @Query("DELETE FROM folders WHERE id = :folderId AND isDefault = 0")
+    suspend fun deleteFolder(folderId: Long)
 }

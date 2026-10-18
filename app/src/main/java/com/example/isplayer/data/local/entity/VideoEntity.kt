@@ -1,10 +1,15 @@
 package com.example.isplayer.data.local.entity
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
+import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.isplayer.domain.model.LocalVideo
 
-@Entity(tableName = "videos")
+@Entity(
+    tableName = "videos",
+    indices = [Index("uri"), Index(value = ["folderId", "dateAdded"]), Index("lastPlayedAt")]
+)
 data class VideoEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
@@ -15,7 +20,9 @@ data class VideoEntity(
     val size: Long,
     val dateAdded: Long,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val lastPlayedAt: Long = 0L,
+    @ColumnInfo(defaultValue = "0") val playbackPosition: Long = 0L
 ) {
     fun toDomain(): LocalVideo {
         return LocalVideo(
@@ -27,7 +34,9 @@ data class VideoEntity(
             size = size,
             dateAdded = dateAdded,
             width = width,
-            height = height
+            height = height,
+            lastPlayedAt = lastPlayedAt,
+            playbackPosition = playbackPosition
         )
     }
 }
@@ -42,6 +51,8 @@ fun LocalVideo.toEntity(): VideoEntity {
         size = size,
         dateAdded = dateAdded,
         width = width,
-        height = height
+        height = height,
+        lastPlayedAt = lastPlayedAt,
+        playbackPosition = playbackPosition
     )
 }

@@ -16,7 +16,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -30,6 +31,11 @@ import androidx.compose.material.icons.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -39,6 +45,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import coil.compose.AsyncImage
+import coil.size.Precision
+import com.example.isplayer.data.storage.VideoThumbnail
+import com.example.isplayer.data.storage.LocalHlsSupport
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,6 +62,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
@@ -61,8 +71,13 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import com.example.isplayer.domain.model.LocalVideo
 import com.example.isplayer.utils.bounceClick
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -79,8 +94,10 @@ fun PlayerScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     
-    val playlist by viewModel.playlist.collectAsState()
+    val playlist by viewModel.playlist.collectAsStateWithLifecycle()
 
     // Player states
     var currentVideoUri by remember { mutableStateOf(videoUri) }
@@ -93,6 +110,11 @@ fun PlayerScreen(
     var isSeeking by remember { mutableStateOf(false) }
     var lastSeekTime by remember { mutableStateOf(0L) }
     var isExiting by remember { mutableStateOf(false) }
+    var playbackError by remember { mutableStateOf<String?>(null) }
+    var firstFrameUri by remember { mutableStateOf<String?>(null) }
+    var isPreparing by remember { mutableStateOf(true) }
+    var hlsMediaUri by remember { mutableStateOf<String?>(null) }
+    val localHls = remember(context) { LocalHlsSupport(context.applicationContext) }
     
     // New UI States
     var isScreenLocked by remember { mutableStateOf(false) }
@@ -109,6 +131,31 @@ fun PlayerScreen(
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     val maxVolume = remember { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
 
+    fun updateVideoOrientation(width: Int, height: Int) {
+        if (activity == null || isExiting || isRotationLocked || width <= 0 || height <= 0) return
+        val orientation = if (width > height) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        if (activity.requestedOrientation != orientation) activity.requestedOrientation = orientation
+    }
+
+    fun playVideo(video: LocalVideo) {
+        currentVideoUri = video.uri
+        currentVideoTitle = video.title
+        currentPosition = 0L
+        duration = 0L
+        updateVideoOrientation(video.width, video.height)
+    }
+
+    fun playNextVideo() {
+        val currentIndex = playlist.indexOfFirst { it.uri == currentVideoUri }
+        if (currentIndex in 0 until playlist.size - 1) {
+            playVideo(playlist[currentIndex + 1])
+        }
+    }
+
     val exoPlayer = remember {
         // Use DefaultDataSource.Factory but with a content resolver that can handle SAF uris properly
         val dataSourceFactory = DefaultDataSource.Factory(context)
@@ -118,23 +165,36 @@ fun PlayerScreen(
             .build()
     }
 
+    fun recordPlaybackProgress() {
+        exoPlayer.playbackSnapshot()?.let {
+            viewModel.recordPlaybackProgress(it.uri, it.position, it.duration)
+        }
+    }
+
+    val currentVideoId = playlist.firstOrNull { it.uri == currentVideoUri }?.id
+    LaunchedEffect(currentVideoId) {
+        if (currentVideoId != null) {
+            viewModel.markVideoPlayed(currentVideoUri)
+        }
+    }
+
     LaunchedEffect(currentVideoUri) {
         try {
+            playbackError = null
+            firstFrameUri = null
+            isPreparing = true
+            isPlaying = false
+            exoPlayer.pause()
+            exoPlayer.playbackSnapshot()?.let {
+                viewModel.savePlaybackProgress(it.uri, it.position, it.duration)
+            }
+            exoPlayer.stop()
+            exoPlayer.clearMediaItems()
+            duration = 0L
+            currentPosition = 0L
+            val resumePosition = viewModel.restorePlaybackPosition(currentVideoUri)
             val uri = Uri.parse(currentVideoUri)
             
-            // If it's a content:// URI from SAF, we must ensure we still have permission to read it
-            if (currentVideoUri.startsWith("content://")) {
-                try {
-                    // 尝试检查是否有权限，如果没有则尝试获取
-                    context.contentResolver.takePersistableUriPermission(
-                        uri,
-                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                } catch (e: Exception) {
-                    // Ignore, we might already have it or it's not persistable
-                }
-            }
-
             val mediaItem = if (currentVideoUri.startsWith("file:///android_asset/")) {
                 val assetPath = currentVideoUri.removePrefix("file:///android_asset/")
                 MediaItem.fromUri(Uri.parse("asset:///$assetPath"))
@@ -143,11 +203,27 @@ fun PlayerScreen(
                     .setUri(uri)
                     .build()
             }
-            exoPlayer.setMediaItem(mediaItem)
+            val identifiedItem = mediaItem.buildUpon().setMediaId(currentVideoUri).build()
+            val hlsSource = if (currentVideoUri.startsWith("file:///android_asset/")) null else {
+                withContext(Dispatchers.IO) {
+                    localHls.createMediaSourceIfHls(identifiedItem, currentVideoTitle)
+                }
+            }
+            hlsMediaUri = if (hlsSource != null) currentVideoUri else null
+            if (hlsSource != null) {
+                exoPlayer.setMediaSource(hlsSource, resumePosition)
+            } else {
+                exoPlayer.setMediaItem(identifiedItem, resumePosition)
+            }
+            currentPosition = resumePosition
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            isPreparing = false
             android.util.Log.e("PlayerScreen", "Error setting media item: ${e.message}")
+            playbackError = e.message ?: "无法读取视频，请重新授权包含清单、分片和密钥的完整文件夹。"
         }
     }
     
@@ -155,16 +231,22 @@ fun PlayerScreen(
         exoPlayer.setPlaybackSpeed(playbackSpeed)
     }
 
-    val performExit = {
-        isExiting = true
-        exoPlayer.pause()
-        activity?.let {
-            it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            val window = it.window
-            val insetsController = WindowCompat.getInsetsController(window, window.decorView)
-            insetsController.show(WindowInsetsCompat.Type.systemBars())
+    val performExit: () -> Unit = {
+        if (!isExiting) {
+            isExiting = true
+            exoPlayer.pause()
+            val snapshot = exoPlayer.playbackSnapshot()
+            scope.launch {
+                snapshot?.let { viewModel.savePlaybackProgress(it.uri, it.position, it.duration) }
+                activity?.let {
+                    it.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    val window = it.window
+                    val insetsController = WindowCompat.getInsetsController(window, window.decorView)
+                    insetsController.show(WindowInsetsCompat.Type.systemBars())
+                }
+                onNavigateBack()
+            }
         }
-        onNavigateBack()
     }
 
     BackHandler {
@@ -180,16 +262,11 @@ fun PlayerScreen(
             insetsController.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             
             // Set initial orientation based on video dimensions before ExoPlayer is ready
-            if (!isRotationLocked && initialWidth > 0 && initialHeight > 0) {
-                if (initialWidth > initialHeight) {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                } else {
-                    activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                }
-            }
+            updateVideoOrientation(initialWidth, initialHeight)
         }
         onDispose {
-            if (activity != null) {
+            // Configuration recreation is not a user exit: do not request another rotation.
+            if (activity != null && !activity.isChangingConfigurations && !activity.isFinishing) {
                 val window = activity.window
                 val insetsController = WindowCompat.getInsetsController(window, window.decorView)
                 insetsController.show(WindowInsetsCompat.Type.systemBars())
@@ -198,53 +275,83 @@ fun PlayerScreen(
         }
     }
 
+    val latestPlayNextVideo by rememberUpdatedState(newValue = { playNextVideo() })
+
     // ExoPlayer Listener
-    DisposableEffect(exoPlayer) {
+    DisposableEffect(exoPlayer, lifecycleOwner, viewModel) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 super.onPlayerError(error)
+                isPreparing = false
                 // 仅保留基本错误日志，去除详细的追踪日志
                 android.util.Log.e("PlayerScreen", "ExoPlayer Error: ${error.message}")
+                playbackError = "无法播放此视频。请确认格式受支持；本地 m3u8 需要完整的分片和密钥，并授权它们所在的整个文件夹。"
             }
 
             override fun onIsPlayingChanged(isPlayingState: Boolean) {
                 isPlaying = isPlayingState
+                if (!isPlayingState) recordPlaybackProgress()
             }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
-                    duration = exoPlayer.duration
+                    duration = exoPlayer.duration.coerceAtLeast(0)
+                    if (!exoPlayer.currentTracks.containsType(C.TRACK_TYPE_VIDEO)) isPreparing = false
+                } else if (playbackState == Player.STATE_ENDED) {
+                    isPreparing = false
+                    recordPlaybackProgress()
+                    latestPlayNextVideo()
                 }
             }
             override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (videoSize.width > 0 && videoSize.height > 0 && !isRotationLocked) {
-                    if (videoSize.width > videoSize.height) {
-                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    } else {
-                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                    }
+                updateVideoOrientation(videoSize.width, videoSize.height)
+            }
+
+            override fun onRenderedFirstFrame() {
+                val renderedUri = exoPlayer.currentMediaItem?.mediaId
+                if (renderedUri == currentVideoUri) {
+                    firstFrameUri = renderedUri
+                    isPreparing = false
                 }
             }
         }
+        val lifecycleObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) recordPlaybackProgress()
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         exoPlayer.addListener(listener)
         onDispose {
+            recordPlaybackProgress()
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
             exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
     }
 
-    // Poll current position
-    LaunchedEffect(Unit) {
+    LaunchedEffect(exoPlayer, viewModel, isPlaying) {
+        if (!isPlaying) return@LaunchedEffect
         while (true) {
-            if (!isSeeking && System.currentTimeMillis() - lastSeekTime > 1000) {
-                currentPosition = exoPlayer.currentPosition
-            }
-            delay(500)
+            delay(5000)
+            recordPlaybackProgress()
+        }
+    }
+
+    // Poll current position
+    LaunchedEffect(exoPlayer, lifecycleOwner, isControlsVisible, isPlaying, isSeeking) {
+        if (!isControlsVisible || isSeeking) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            do {
+                if (System.currentTimeMillis() - lastSeekTime > 1000) {
+                    currentPosition = exoPlayer.currentPosition
+                }
+                if (!isPlaying) break
+                delay(500)
+            } while (true)
         }
     }
 
     // Auto-hide controls
-    LaunchedEffect(isControlsVisible, isPlaying) {
-        if (isControlsVisible && isPlaying) {
+    LaunchedEffect(isControlsVisible, isPlaying, isSeeking) {
+        if (isControlsVisible && isPlaying && !isSeeking) {
             delay(3000)
             isControlsVisible = false
         }
@@ -258,6 +365,17 @@ fun PlayerScreen(
             brightnessLevel = null
             seekText = null
         }
+    }
+
+    playbackError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { playbackError = null },
+            title = { Text("播放失败") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { playbackError = null }) { Text("确定") }
+            }
+        )
     }
 
     Box(
@@ -280,6 +398,39 @@ fun PlayerScreen(
                 },
                 modifier = Modifier.fillMaxSize()
             )
+        }
+
+        val isHlsVideo = hlsMediaUri == currentVideoUri ||
+            currentVideoTitle.endsWith(".m3u8", ignoreCase = true) ||
+            currentVideoUri.substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+        if (isHlsVideo && firstFrameUri != currentVideoUri && !isExiting) {
+            val video = playlist.firstOrNull { it.uri == currentVideoUri }
+            if (video != null) {
+                AsyncImage(
+                    model = coil.request.ImageRequest.Builder(context)
+                        .data(VideoThumbnail(video.uri, "${video.size}:${video.duration}:${video.dateAdded}", cacheOnly = true))
+                        .size(512)
+                        .precision(Precision.INEXACT)
+                        .crossfade(false)
+                        .build(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            if (isPreparing) {
+                Box(
+                    modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.2f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(36.dp),
+                        color = Color.White,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                        strokeWidth = 3.dp
+                    )
+                }
+            }
         }
 
         // 2. Gesture Overlay
@@ -459,41 +610,31 @@ fun PlayerScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(24.dp)
-                                .pointerInput(Unit) {
-                                    detectHorizontalDragGestures(
-                                        onDragStart = { isSeeking = true },
-                                        onDragEnd = {
-                                            exoPlayer.seekTo(currentPosition)
-                                            lastSeekTime = System.currentTimeMillis()
-                                            isSeeking = false
-                                        },
-                                        onDragCancel = {
-                                            exoPlayer.seekTo(currentPosition)
-                                            lastSeekTime = System.currentTimeMillis()
-                                            isSeeking = false
-                                        }
-                                    ) { change, dragAmount ->
-                                        if (duration > 0) {
-                                            val deltaMs = (dragAmount / size.width) * duration
-                                            currentPosition = (currentPosition + deltaMs).toLong().coerceIn(0L, duration)
-                                        }
-                                    }
-                                }
-                                .pointerInput(Unit) {
-                                    detectTapGestures(
-                                        onPress = { offset ->
-                                            if (duration > 0) {
-                                                isSeeking = true
-                                                currentPosition = ((offset.x / size.width) * duration).toLong().coerceIn(0L, duration)
-                                                val press = tryAwaitRelease()
-                                                if (press) {
+                                .pointerInput(exoPlayer, currentVideoUri) {
+                                    awaitEachGesture {
+                                        val down = awaitFirstDown()
+                                        if (duration <= 0 || size.width <= 0) return@awaitEachGesture
+                                        isSeeking = true
+                                        try {
+                                            var change = down
+                                            while (true) {
+                                                val fraction = (change.position.x / size.width).coerceIn(0f, 1f)
+                                                currentPosition = (fraction * duration).toLong()
+                                                change.consume()
+                                                if (!change.pressed) {
                                                     exoPlayer.seekTo(currentPosition)
                                                     lastSeekTime = System.currentTimeMillis()
+                                                    break
                                                 }
-                                                isSeeking = false
+                                                val next = awaitPointerEvent().changes
+                                                    .firstOrNull { it.id == down.id } ?: break
+                                                if (next.isConsumed) break
+                                                change = next
                                             }
+                                        } finally {
+                                            isSeeking = false
                                         }
-                                    )
+                                    }
                                 },
                             contentAlignment = Alignment.CenterStart
                         ) {
@@ -544,20 +685,7 @@ fun PlayerScreen(
                                     icon = Icons.Default.SkipNext,
                                     contentDescription = "下一个视频",
                                     onClick = {
-                                        val currentIndex = playlist.indexOfFirst { it.uri == currentVideoUri }
-                                        if (currentIndex in 0 until playlist.size - 1) {
-                                            val nextVideo = playlist[currentIndex + 1]
-                                            currentVideoUri = nextVideo.uri
-                                            currentVideoTitle = nextVideo.title
-
-                                            if (!isRotationLocked && nextVideo.width > 0 && nextVideo.height > 0) {
-                                                if (nextVideo.width > nextVideo.height) {
-                                                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                                } else {
-                                                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                                }
-                                            }
-                                        }
+                                        playNextVideo()
                                     }
                                 )
                             }
@@ -711,27 +839,18 @@ fun PlayerScreen(
                                     .clip(MaterialTheme.shapes.medium)
                                     .background(if (video.uri == currentVideoUri) MaterialTheme.colorScheme.primary.copy(alpha = 0.24f) else Color.Transparent)
                                     .clickable {
-                                        currentVideoUri = video.uri
-                                        currentVideoTitle = video.title
+                                        playVideo(video)
                                         showPlaylist = false
-                                        
-                                        // Update orientation immediately for the new video
-                                        if (!isRotationLocked && video.width > 0 && video.height > 0) {
-                                            if (video.width > video.height) {
-                                                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                            } else {
-                                                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                            }
-                                        }
                                     }
                                     .padding(8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 AsyncImage(
                                     model = coil.request.ImageRequest.Builder(LocalContext.current)
-                                        .data(video.uri)
+                                        .data(VideoThumbnail(video.uri, "${video.size}:${video.duration}:${video.dateAdded}"))
                                         .crossfade(true)
                                         .size(256) // Small size for playlist thumbnail
+                                        .precision(Precision.INEXACT)
                                         .build(),
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
@@ -773,7 +892,7 @@ private fun PlayerIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(if (prominent) 44.dp else 40.dp)
+            .size(40.dp)
             .clip(MaterialTheme.shapes.medium)
             .background(
                 when {
@@ -789,9 +908,18 @@ private fun PlayerIconButton(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = Color.White,
-            modifier = Modifier.size(if (prominent) 26.dp else 22.dp)
+            modifier = Modifier.size(22.dp)
         )
     }
+}
+
+private data class PlaybackSnapshot(val uri: String, val position: Long, val duration: Long)
+
+private fun Player.playbackSnapshot(): PlaybackSnapshot? {
+    val uri = currentMediaItem?.mediaId?.takeIf { it.isNotBlank() } ?: return null
+    val totalDuration = duration.takeIf { it > 0 } ?: return null
+    val position = if (playbackState == Player.STATE_ENDED) totalDuration else currentPosition
+    return PlaybackSnapshot(uri, position.coerceIn(0, totalDuration), totalDuration)
 }
 
 private fun formatMinSec(timeMs: Long): String {

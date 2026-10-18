@@ -14,6 +14,8 @@ import androidx.navigation.compose.rememberNavController
 import com.example.isplayer.domain.model.LocalVideo
 import com.example.isplayer.presentation.home.HomeScreen
 import com.example.isplayer.presentation.player.PlayerScreen
+import com.example.isplayer.presentation.recent.RecentScreen
+import com.example.isplayer.presentation.settings.SettingsScreen
 import com.example.isplayer.ui.theme.IsPlayerTheme
 import dagger.hilt.android.AndroidEntryPoint
 import java.nio.charset.StandardCharsets
@@ -29,15 +31,32 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     val navController = rememberNavController()
+                    fun navigateToPlayer(video: LocalVideo) {
+                        val encodedUri = java.net.URLEncoder.encode(java.net.URLEncoder.encode(video.uri, "UTF-8"), "UTF-8")
+                        val encodedTitle = java.net.URLEncoder.encode(java.net.URLEncoder.encode(video.title, "UTF-8"), "UTF-8")
+                        navController.navigate("player/$encodedUri/$encodedTitle/${video.folderId}?width=${video.width}&height=${video.height}")
+                    }
                     
                     NavHost(navController = navController, startDestination = "home") {
                         composable("home") {
                             HomeScreen(
-                                onVideoClick = { video ->
-                                    val encodedUri = java.net.URLEncoder.encode(java.net.URLEncoder.encode(video.uri, "UTF-8"), "UTF-8")
-                                    val encodedTitle = java.net.URLEncoder.encode(java.net.URLEncoder.encode(video.title, "UTF-8"), "UTF-8")
-                                    navController.navigate("player/$encodedUri/$encodedTitle/${video.folderId}?width=${video.width}&height=${video.height}")
-                                }
+                                onVideoClick = ::navigateToPlayer,
+                                onRecentClick = { navController.navigate("recent") },
+                                onSettingsClick = { navController.navigate("settings") },
+                                onExitApp = { finish() }
+                            )
+                        }
+
+                        composable("recent") {
+                            RecentScreen(
+                                onNavigateBack = { navController.popBackStack() },
+                                onVideoClick = ::navigateToPlayer
+                            )
+                        }
+
+                        composable("settings") {
+                            SettingsScreen(
+                                onNavigateBack = { navController.popBackStack() }
                             )
                         }
                         
